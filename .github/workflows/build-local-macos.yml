@@ -121,40 +121,40 @@ jobs:
       - name: Verify DMG, ZIP, architecture, identity and signature
         run: bash scripts/verify-macos-artifacts.sh dist
 
-      - name: Verify first launch on a fresh profile
+      - name: Install macOS regression tools
+        timeout-minutes: 15
+        env:
+          HOMEBREW_NO_ANALYTICS: '1'
+          HOMEBREW_NO_AUTO_UPDATE: '1'
         run: |
           set -euo pipefail
-          app="dist/mac-arm64/Feishin.app/Contents/MacOS/Feishin"
-          profile="$HOME/Library/Application Support/Feishin"
-          test ! -e "$profile"
-          "$app" > dist/startup.log 2>&1 &
-          app_pid=$!
-          stop_app() {
-            local exit_code=0
-            if kill -0 "$app_pid" 2>/dev/null; then
-              kill "$app_pid"
-            fi
-            # wait may report the SIGTERM used to stop the smoke test.
-            wait "$app_pid" || exit_code=$?
-            echo "Smoke test process exit code: $exit_code"
-          }
-          trap stop_app EXIT
-          for attempt in {1..30}; do
-            if grep -Fq 'Main window created' dist/startup.log; then
-              break
-            fi
-            if ! kill -0 "$app_pid" 2>/dev/null; then
-              break
-            fi
-            sleep 1
-          done
-          cat dist/startup.log
-          grep -Fq 'Main window created' dist/startup.log
-          kill -0 "$app_pid"
-          test -d "$profile"
-          stop_app
-          trap - EXIT
-          echo "First launch created the Feishin profile and the test process exited."
+          command -v mpv >/dev/null || brew install mpv
+          command -v ffmpeg >/dev/null || brew install ffmpeg
+          mpv --version | sed -n '1p'
+          ffmpeg -version | sed -n '1p'
+
+      - name: Verify packaged startup, tag editing and MPV
+        timeout-minutes: 6
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          dmgs=(dist/*.dmg)
+          test "${#dmgs[@]}" -eq 1
+          mounted="$(mktemp -d "$RUNNER_TEMP/feishin-dmg.XXXXXX")"
+          hdiutil attach -readonly -nobrowse -noautoopen -quiet -mountpoint "$mounted" "${dmgs[0]}"
+          trap 'hdiutil detach "$mounted" -quiet || hdiutil detach "$mounted" -quiet -force' EXIT
+          node scripts/verify-packaged-macos.mjs "$mounted/Feishin.app" dist/startup.log 2>&1 \
+            | tee dist/macos-regression.log
+
+      - name: Upload regression logs on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: macos-regression-failure-${{ github.sha }}
+          path: |
+            dist/startup.log
+            dist/macos-regression.log
+          if-no-files-found: ignore
 
       - name: Upload verified DMG
         id: dmg
@@ -188,6 +188,7 @@ jobs:
             dist/fingerprints.txt
             dist/build.log
             dist/startup.log
+            dist/macos-regression.log
             dist/electron-sha256.txt
             dist/audit/audit.json
             dist/audit/audit-summary.txt

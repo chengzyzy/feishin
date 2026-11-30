@@ -53,7 +53,7 @@ jobs:
 
           应用源码对应 [提交 ${GITHUB_SHA:0:8}]($commit_url)，构建证据见 [Actions #$GITHUB_RUN_ID]($run_url)。Nightly 标签用于固定下载入口，应用源码以此处记录的构建提交为准。
 
-          DMG 使用本次 Actions 的原始产物。发布前已核对 SHA-256，构建已通过架构、签名完整性与空白配置首次启动检查。真实 Navidrome 连接和播放需单独运行验收。
+          DMG 使用本次 Actions 的原始产物。发布前已核对 SHA-256，并从原始 DMG 验证空白配置启动、MP3 和 FLAC 标签与封面读写，以及通过本机 HTTP 测试音频验证 MPV 播放、切歌、定位和暂停。
 
           应用采用 ad-hoc 签名，未做 Apple 公证。
 
