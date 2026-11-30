@@ -198,19 +198,30 @@ async function verifyMpv(socket, appPid, streams) {
 }
 
 async function verifyTags(socket, file, cover) {
-    await evaluate(socket, () => {
-        document.querySelector('#ci-media')?.remove();
-        const input = document.createElement('input');
-        input.id = 'ci-media';
-        input.type = 'file';
-        document.body.append(input);
+    await waitFor('select audio fixture', async () => {
+        // A Runtime object stays tied to the input without a separate DOM node-map lookup.
+        const { result } = await devTools(socket, 'Runtime.evaluate', {
+            expression: `(() => {
+                document.querySelector('#ci-media')?.remove();
+                const input = document.createElement('input');
+                input.id = 'ci-media';
+                input.type = 'file';
+                document.body.append(input);
+                return input;
+            })()`,
+            returnByValue: false,
+        });
+        assert(result.objectId, 'Audio fixture input was not created');
+        try {
+            await devTools(socket, 'DOM.setFileInputFiles', {
+                files: [file],
+                objectId: result.objectId,
+            });
+        } finally {
+            await devTools(socket, 'Runtime.releaseObject', { objectId: result.objectId });
+        }
+        return true;
     });
-    const { root } = await devTools(socket, 'DOM.getDocument');
-    const { nodeId } = await devTools(socket, 'DOM.querySelector', {
-        nodeId: root.nodeId,
-        selector: '#ci-media',
-    });
-    await devTools(socket, 'DOM.setFileInputFiles', { files: [file], nodeId });
     const { after, artwork, before, mimeType } = await evaluate(
         socket,
         async (edits, artworkBase64) => {
@@ -310,7 +321,12 @@ try {
     socket = await waitFor('packaged Electron renderer', rendererSocket, 30000);
     await waitFor('preload API and window', () =>
         evaluate(socket, () =>
-            Boolean(document.body && window.api?.files && window.api?.mpvPlayer),
+            Boolean(
+                document.readyState === 'complete' &&
+                document.querySelector('#root > :not(script):not(style)') &&
+                window.api?.files &&
+                window.api?.mpvPlayer,
+            ),
         ),
     );
     console.log('PASS: startup from original DMG with a fresh profile');
