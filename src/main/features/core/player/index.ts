@@ -52,9 +52,10 @@ const socketPath = isWindows() ? `\\\\.\\pipe\\mpvserver-${pid}` : `/tmp/node-mp
 let suppressRendererPlaybackEvents = false;
 // Bumped on quit so late events from a dying instance are ignored after a new one starts.
 let playbackEventGeneration = 0;
+let restoringTrack: null | symbol = null;
 
 const sendRendererPlaybackEvent = (channel: string, ...args: unknown[]) => {
-    if (suppressRendererPlaybackEvents) {
+    if (suppressRendererPlaybackEvents || restoringTrack) {
         return;
     }
     getMainWindow()?.webContents.send(channel, ...args);
@@ -307,6 +308,7 @@ const waitForMpvExit = async (child?: ChildProcess) => {
 };
 
 const quit = async (mpv: MpvAPI) => {
+    restoringTrack = null;
     suppressRendererPlaybackEvents = true;
     playbackEventGeneration += 1;
     const child = getMpvChildProcess(mpv);
@@ -539,6 +541,7 @@ ipcMain.on('player-play', async () => {
 
 // Pauses the player
 ipcMain.on('player-pause', async () => {
+    restoringTrack = null;
     try {
         await getMpvInstance()?.pause();
     } catch (err: any | NodeMpvError) {
@@ -548,6 +551,7 @@ ipcMain.on('player-pause', async () => {
 
 // Stops the player
 ipcMain.on('player-stop', async () => {
+    restoringTrack = null;
     try {
         await getMpvInstance()?.stop();
     } catch (err: any | NodeMpvError) {
@@ -557,6 +561,7 @@ ipcMain.on('player-stop', async () => {
 
 // Goes to the next track in the playlist
 ipcMain.on('player-next', async () => {
+    restoringTrack = null;
     try {
         await getMpvInstance()?.next();
     } catch (err: any | NodeMpvError) {
@@ -566,6 +571,7 @@ ipcMain.on('player-next', async () => {
 
 // Goes to the previous track in the playlist
 ipcMain.on('player-previous', async () => {
+    restoringTrack = null;
     try {
         await getMpvInstance()?.prev();
     } catch (err: any | NodeMpvError) {
@@ -584,6 +590,7 @@ ipcMain.on('player-seek', async (_event, time: number) => {
 
 // Seeks to the given time in seconds
 ipcMain.on('player-seek-to', async (_event, time: number) => {
+    restoringTrack = null;
     try {
         await getMpvInstance()?.goToPosition(time);
     } catch (err: any | NodeMpvError) {
@@ -591,8 +598,44 @@ ipcMain.on('player-seek-to', async (_event, time: number) => {
     }
 });
 
+// 仅准备原曲，不在此处播放。加载期间用户可能已经切换服务器或暂停。
+ipcMain.handle('player-restore-track', async (event, request: unknown) => {
+    const mpv = getMpvInstance();
+    if (!mpv || !isTrustedIpcSender(event) || !request || typeof request !== 'object') return false;
+    const { position, url } = request as Record<string, unknown>;
+    if (
+        typeof position !== 'number' ||
+        !Number.isFinite(position) ||
+        position < 0 ||
+        typeof url !== 'string' ||
+        !/^https?:\/\//i.test(url) ||
+        !URL.canParse(url)
+    )
+        return false;
+    const operation = Symbol();
+    restoringTrack = operation;
+    const active = () => restoringTrack === operation && mpv === getMpvInstance();
+    try {
+        await mpv.pause();
+        if (!active()) return false;
+        // node-mpv 的 replace 在收到 file-loaded 后才完成。
+        await mpv.load(url, 'replace');
+        if (!active()) return false;
+        if (position > 0 && (await mpv.getProperty('seekable')) && active()) {
+            await mpv.goToPosition(position);
+        }
+        return active();
+    } catch {
+        log.warn('Unable to restore MPV track');
+        return false;
+    } finally {
+        if (restoringTrack === operation) restoringTrack = null;
+    }
+});
+
 // Sets the queue in position 0 and 1 to the given data. Used when manually starting a song or using the next/prev buttons
 ipcMain.on('player-set-queue', async (_event, current?: string, next?: string, pause?: boolean) => {
+    restoringTrack = null;
     if (!current && !next) {
         try {
             await getMpvInstance()?.clearPlaylist();
@@ -616,7 +659,7 @@ ipcMain.on('player-set-queue', async (_event, current?: string, next?: string, p
                 await getMpvInstance()?.load(current, 'replace');
             } catch (error: any | NodeMpvError) {
                 mpvLog({ action: `Failed to load current song` }, error);
-                await getMpvInstance()?.play();
+                return;
             }
 
             if (next) {
@@ -700,6 +743,7 @@ ipcMain.on('player-mute', async (_event, mute: boolean) => {
 });
 
 ipcMain.handle('player-get-time', async (): Promise<number | undefined> => {
+    if (restoringTrack) return undefined;
     try {
         const mpv = getMpvInstance();
         if (!mpv) {
@@ -871,10 +915,7 @@ const cleanupMpv = async (force = false) => {
     }
 };
 
-// When the OS resumes from sleep, any network stream mpv had open is likely dead
-// (the connection silently dropped while the network adapter was suspended). Tell
-// the renderer to reload mpv so it reconnects with a fresh stream instead of staying
-// stuck on the old, now-dead connection until the app is manually restarted.
+// 播放意图和队列由渲染进程持有，唤醒本身不触发预加载。
 powerMonitor.on('resume', () => {
     mpvLog({ action: 'System resumed from sleep, notifying renderer to reconnect mpv' });
     getMainWindow()?.webContents.send('renderer-mpv-reconnect');

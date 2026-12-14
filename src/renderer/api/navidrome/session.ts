@@ -71,6 +71,18 @@ export async function requestNavidrome(
         try {
             reply = await send(current);
         } catch (error) {
+            if (
+                operation === 'read' &&
+                signal &&
+                !attempt &&
+                isAxiosError(error) &&
+                error.code === 'ERR_NETWORK' &&
+                window.navigator?.onLine === false
+            ) {
+                await waitForReconnect(signal);
+                current = activeServer(server, started);
+                continue;
+            }
             if (!isAxiosError(error) || error.response?.status !== 401) {
                 if (
                     attempt ||
@@ -118,6 +130,22 @@ function acceptRenewal(reply: AxiosResponse, current: Server, latest: Server, st
         useAuthStore.getState().actions.updateServer(current.id, { ndCredential: header });
         started.renewedAt = Date.now();
     }
+}
+
+function waitForReconnect(signal: AbortSignal) {
+    return new Promise<void>((resolve, reject) => {
+        signal.throwIfAborted();
+        function online() {
+            signal.removeEventListener('abort', cancel);
+            resolve();
+        }
+        function cancel() {
+            window.removeEventListener('online', online);
+            reject(new NavidromeRequestError());
+        }
+        signal.addEventListener('abort', cancel, { once: true });
+        window.addEventListener('online', online, { once: true });
+    });
 }
 
 const KEEPALIVE_INTERVAL = 30 * 60 * 1000;

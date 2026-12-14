@@ -36,7 +36,7 @@ const reject = (status) =>
 const ok = (body = {}, headers = {}) => ({ data: body, headers, status: 200 });
 const login = () => ok({ subsonicSalt: 'salt', subsonicToken: 'ss', token: 'new' });
 
-function fixture(post = login, server = initial, get = ok) {
+function fixture(post = login, server = initial, get = ok, network = {}) {
     const calls = { delete: 0, login: 0, notices: 0 };
     const state = { currentServer: server, serverList: { a: server } };
     const subscribers = new Set();
@@ -78,6 +78,7 @@ function fixture(post = login, server = initial, get = ok) {
             return imports[k];
         },
         {
+            ...network,
             api: {
                 localSettings: {
                     passwordGet: async () => 'test',
@@ -251,3 +252,37 @@ test('B3: unsupported servers stop, transient failures back off without logout',
         assert.deepEqual(calls, { delete: 0, login: 0, notices: 0 });
     }
 });
+
+test('C4: reconnect retries only the pending uncancelled read, once', async () => {
+    const events = new EventTarget();
+    events.navigator = { onLine: false };
+    const { api } = fixture(login, initial, ok, eventsProxy(events));
+    const abort = new AbortController();
+    let reads = 0;
+    const send = () => {
+        reads++;
+        return events.navigator.onLine
+            ? ok()
+            : Promise.reject(new axios.AxiosError('offline', 'ERR_NETWORK'));
+    };
+    const first = api.requestNavidrome(initial, send, 'read', new AbortController().signal);
+    const cancelled = api.requestNavidrome(initial, send, 'read', abort.signal);
+    const checked = Promise.allSettled([first, cancelled]);
+    await new Promise(setImmediate);
+    abort.abort();
+    events.navigator.onLine = true;
+    events.dispatchEvent(new Event('online'));
+    events.dispatchEvent(new Event('online'));
+    assert.deepEqual(
+        (await checked).map((r) => r.status),
+        ['fulfilled', 'rejected'],
+    );
+    assert.equal(reads, 3);
+});
+function eventsProxy(events) {
+    return {
+        addEventListener: events.addEventListener.bind(events),
+        navigator: events.navigator,
+        removeEventListener: events.removeEventListener.bind(events),
+    };
+}

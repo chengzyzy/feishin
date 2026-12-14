@@ -108,7 +108,7 @@ const createPlayer = ({ failLaunch, failProperty, stalledQuit } = {}) => {
                 handle: (name, handler) => handlers.set(name, handler),
                 on: (name, handler) => handlers.set(name, handler),
             },
-            powerMonitor: { on: noop },
+            powerMonitor: { on: (name, listener) => handlers.set(name, listener) },
         },
         'fs/promises': { rm: async () => {} },
         'lodash/uniq': (items) => [...new Set(items)],
@@ -184,5 +184,31 @@ test('a stalled quit kills the owned child and waits for its exit before restart
     await player.invoke('player-initialize', {});
     assert.equal((await player.invoke('player-restart', {})).success, true);
     assert.deepEqual(player.lifecycle, ['start:1', 'quit:1', 'kill:1', 'exit:1', 'start:2']);
+    await player.invoke('player-quit');
+});
+
+test('C1: the system resume notification alone does not preload anything', async () => {
+    const player = createPlayer();
+    await player.invoke('resume');
+    assert.deepEqual(player.notices, [['renderer-mpv-reconnect']]);
+    assert.deepEqual(player.lifecycle, []);
+});
+test('C2/C3: restore loads paused, seeks after readiness and never forces play on failure', async () => {
+    const player = createPlayer();
+    await player.invoke('player-initialize', {});
+    const mpv = player.instance();
+    const order = [];
+    mpv.pause = async () => order.push('pause');
+    mpv.load = async () => order.push('loaded');
+    mpv.goToPosition = async (n) => order.push(n);
+    mpv.play = async () => order.push('play');
+    const args = { position: 15, url: 'http://127.0.0.1/song' };
+    assert.equal(await player.invoke('player-restore-track', args), true);
+    assert.deepEqual(order, ['pause', 'loaded', 15]);
+    mpv.load = async () => {
+        throw new Error('unavailable');
+    };
+    assert.equal(await player.invoke('player-restore-track', args), false);
+    assert.deepEqual(order, ['pause', 'loaded', 15, 'pause']);
     await player.invoke('player-quit');
 });

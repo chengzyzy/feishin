@@ -3,6 +3,7 @@ import type { RefObject } from 'react';
 import isElectron from 'is-electron';
 import { useEffect, useImperativeHandle, useRef, useState } from 'react';
 
+import { createPlaybackRecovery } from './playback-recovery';
 import { playerHandoff } from './player-handoff';
 
 import { eventEmitter } from '/@/renderer/events/event-emitter';
@@ -13,15 +14,18 @@ import { useRadioStore } from '/@/renderer/features/radio/hooks/use-radio-player
 import { getMpvProperties } from '/@/renderer/features/settings/components/playback/mpv-properties';
 import {
     setMpvInitialized,
+    useAuthStore,
     useMpvInitialized,
     usePlaybackSettings,
     usePlayerActions,
     usePlayerSong,
     usePlayerStore,
     useSettingsStore,
+    useTimestampStoreBase,
 } from '/@/renderer/store';
 import { logger } from '/@/renderer/utils/logger';
-import { PlayerStatus } from '/@/shared/types/types';
+import { ServerType } from '/@/shared/types/domain-types';
+import { PlayerStatus, PlayerType } from '/@/shared/types/types';
 
 export interface MpvPlayerEngineHandle extends AudioPlayer {}
 
@@ -70,15 +74,74 @@ export const MpvPlayerEngine = (props: MpvPlayerEngineProps) => {
     const mpvProperties = useSettingsStore((store) => store.playback.mpvProperties);
     const [reloadTrigger, setReloadTrigger] = useState(0);
 
+    const [recovery] = useState(() =>
+        createPlaybackRecovery({
+            pause: () => usePlayerStore.getState().mediaPause(),
+            play: () => mpvPlayer?.play(),
+            prepare: async (position, active) => {
+                const { currentSong } = usePlayerStore.getState().getPlayerData();
+                if (!mpvPlayer || !currentSong) return false;
+                try {
+                    const { transcode } = useSettingsStore.getState().playback;
+                    const url = await getSongUrl(currentSong, transcode, true);
+                    if (
+                        !url ||
+                        !active() ||
+                        !(await mpvPlayer.restoreTrack(url, position)) ||
+                        !active()
+                    )
+                        return false;
+                    const { nextSong } = usePlayerStore.getState().getPlayerData();
+                    if (nextSong && nextSong.id !== currentSong.id) {
+                        const next = await getSongUrl(nextSong, transcode, true);
+                        if (
+                            active() &&
+                            nextSong._uniqueId ===
+                                usePlayerStore.getState().getPlayerData().nextSong?._uniqueId
+                        )
+                            mpvPlayer.setQueueNext(next);
+                    }
+                    return active();
+                } catch {
+                    logger.warn('MPV track recovery unavailable');
+                    return false;
+                }
+            },
+            read: readLocalTrack,
+        }),
+    );
+
     useEffect(() => {
         const handleMpvReload = () => {
+            recovery.reset();
             setMpvInitialized(false);
             setReloadTrigger((prev) => prev + 1);
         };
 
         const handleMpvReconnect = () => {
-            handleMpvReload();
+            if (
+                useRadioStore.getState().currentStreamUrl ||
+                useAuthStore.getState().currentServer?.type !== ServerType.NAVIDROME
+            ) {
+                handleMpvReload();
+                return;
+            }
+            if (navigator.onLine) recovery.reconnect();
+            else recovery.interrupted();
         };
+        const online = () => {
+            if (recovery.waiting) recovery.reconnect();
+        };
+        const unsubscribe = useAuthStore.subscribe(({ currentServer }, prev) => {
+            if (
+                prev.currentServer?.id !== currentServer?.id ||
+                prev.currentServer?.username !== currentServer?.username ||
+                prev.currentServer?.url !== currentServer?.url
+            )
+                recovery.reset();
+        });
+        window.addEventListener('offline', recovery.interrupted);
+        window.addEventListener('online', online);
 
         eventEmitter.on('MPV_RELOAD', handleMpvReload);
         // The main process notifies us after the OS resumes from sleep, since the
@@ -86,10 +149,14 @@ export const MpvPlayerEngine = (props: MpvPlayerEngineProps) => {
         mpvPlayerListener?.rendererMpvReconnect(handleMpvReconnect);
 
         return () => {
+            unsubscribe();
+            recovery.reset();
+            window.removeEventListener('offline', recovery.interrupted);
+            window.removeEventListener('online', online);
             eventEmitter.off('MPV_RELOAD', handleMpvReload);
             ipc?.removeAllListeners('renderer-mpv-reconnect');
         };
-    }, []);
+    }, [recovery]);
 
     // Start the mpv instance on startup
     useEffect(() => {
@@ -272,11 +339,11 @@ export const MpvPlayerEngine = (props: MpvPlayerEngineProps) => {
         }
 
         if (playerStatus === PlayerStatus.PLAYING) {
-            mpvPlayer.play();
+            if (!recovery.waiting) mpvPlayer.play();
         } else {
             mpvPlayer.pause();
         }
-    }, [initializationTick, isInitialized, playerStatus]);
+    }, [initializationTick, isInitialized, playerStatus, recovery]);
 
     const hasCurrentSong = !!currentSong?.id;
 
@@ -356,6 +423,7 @@ export const MpvPlayerEngine = (props: MpvPlayerEngineProps) => {
 
     usePlayerEvents(
         {
+            onCurrentSongChange: recovery.changed,
             onMediaNext: () => {
                 replaceMpvQueue(transcode);
             },
@@ -375,12 +443,15 @@ export const MpvPlayerEngine = (props: MpvPlayerEngineProps) => {
             onPlayerPlay: () => {
                 replaceMpvQueue(transcode);
             },
-            onQueueCleared: () => {},
+            onPlayerSeekToTimestamp: recovery.reset,
+            onPlayerStatus: recovery.changed,
+            onPlayerStop: recovery.reset,
+            onQueueCleared: recovery.reset,
             onQueueRestored: () => {
                 replaceMpvQueue(transcode);
             },
         },
-        [transcode],
+        [transcode, recovery],
     );
 
     useImperativeHandle<MpvPlayerEngineHandle, MpvPlayerEngineHandle>(playerRef, () => ({
@@ -405,7 +476,7 @@ export const MpvPlayerEngine = (props: MpvPlayerEngineProps) => {
         },
         play() {
             if (mpvPlayer) {
-                mpvPlayer.play();
+                if (!recovery.waiting) mpvPlayer.play();
             }
         },
         seekTo(seekTo: number) {
@@ -441,6 +512,26 @@ async function handleMpvAutoNext(transcode: {
         ? await getSongUrl(playerData.nextSong, transcode, true)
         : undefined;
     mpvPlayer?.autoNext(nextSongUrl);
+}
+
+function readLocalTrack() {
+    const server = useAuthStore.getState().currentServer;
+    const { getPlayerData, player } = usePlayerStore.getState();
+    const { currentSong } = getPlayerData();
+    if (
+        server?.type !== ServerType.NAVIDROME ||
+        !currentSong ||
+        currentSong._serverId !== server.id ||
+        useRadioStore.getState().currentStreamUrl ||
+        useSettingsStore.getState().playback.type !== PlayerType.LOCAL
+    )
+        return null;
+    return {
+        position: useTimestampStoreBase.getState().timestamp,
+        server: server.id,
+        status: player.status,
+        track: currentSong._uniqueId,
+    };
 }
 
 async function replaceMpvQueue(transcode: {

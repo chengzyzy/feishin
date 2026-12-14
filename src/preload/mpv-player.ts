@@ -90,6 +90,9 @@ const setQueue = (current?: string, next?: string, pause?: boolean) => {
     ipcRenderer.send('player-set-queue', current, next, pause);
 };
 
+const restoreTrack = (url: string, position: number): Promise<boolean> =>
+    ipcRenderer.invoke('player-restore-track', { position, url });
+
 const setQueueNext = (url?: string) => {
     ipcRenderer.send('player-set-queue-next', url);
 };
@@ -232,6 +235,7 @@ export const mpvPlayer = {
     previous,
     quit,
     restart,
+    restoreTrack,
     seek,
     seekTo,
     selectBinary,
