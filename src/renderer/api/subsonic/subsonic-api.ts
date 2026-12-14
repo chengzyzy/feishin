@@ -474,7 +474,7 @@ const silentlyTransformResponse = (data: any) => {
     const jsonBody = JSON.parse(data);
     const status = jsonBody ? jsonBody['subsonic-response']?.status : undefined;
 
-    if (status && status !== 'ok') {
+    if (status && status !== 'ok' && jsonBody['subsonic-response'].error) {
         jsonBody['subsonic-response'].error.code = 0;
     }
 
@@ -526,7 +526,10 @@ export const ssApiClient = (args: {
                             ? 30000
                             : undefined,
                     // In cases where we have a fallback, don't notify the error
-                    transformResponse: silent ? silentlyTransformResponse : undefined,
+                    transformResponse:
+                        silent && current?.type !== ServerType.NAVIDROME
+                            ? silentlyTransformResponse
+                            : undefined,
                     url: `${baseUrl}/${api}`,
                 };
 
@@ -577,10 +580,15 @@ export const ssApiClient = (args: {
             try {
                 // 即使服务器支持表单 POST，操作的语义仍由 Subsonic 路径决定。
                 const read = /^(get[A-Z]|ping\.|search3\.)/.test(api);
-                const response =
+                const response: AxiosResponse =
                     server?.type === ServerType.NAVIDROME
                         ? await requestNavidrome(server, send, read ? 'read' : 'write', signal)
                         : await send(server);
+                // 可选接口可静默失败，但必须先让会话恢复逻辑看到错误码 40。
+                if (silent && server?.type === ServerType.NAVIDROME) {
+                    const failure = response.data?.['subsonic-response']?.error;
+                    if (failure) failure.code = 0;
+                }
                 checkSubsonicResponse(response, server);
                 validateResponse({
                     controller: 'Subsonic',

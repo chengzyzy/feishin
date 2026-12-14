@@ -128,6 +128,130 @@ async function mpvProperty(appPid, property) {
     }
 }
 
+// 只绑定回环地址。测试流量按接口类型计数，日志中不输出 URL 或认证参数。
+function navidromeFixture(tracks) {
+    const counts = {
+        current: 0,
+        expired: 0,
+        keepalive: 0,
+        library: 0,
+        login: 0,
+        next: 0,
+        ping: 0,
+        user: 0,
+    };
+    const songs = ['mp3', 'flac'].map((suffix, i) => ({
+        album: 'CI album',
+        albumArtist: 'CI artist',
+        albumArtistId: 'artist',
+        albumId: 'album',
+        artist: 'CI artist',
+        artistId: 'artist',
+        bitRate: 128,
+        channels: 1,
+        createdAt: '2025-01-01T00:00:00Z',
+        discNumber: 1,
+        duration: 30 + i * 5,
+        genres: [],
+        id: 'ci' + i,
+        orderTitle: 'CI music ' + i,
+        sampleRate: 44100,
+        size: tracks.get('/' + i).length,
+        suffix,
+        title: 'CI music ' + i,
+        trackNumber: i + 1,
+        updatedAt: '2025-01-01T00:00:00Z',
+    }));
+    const serve = (request, response) => {
+        const { pathname, searchParams } = new URL(request.url, 'http://127.0.0.1');
+        response.setHeader('Access-Control-Allow-Origin', '*');
+        response.setHeader(
+            'Access-Control-Allow-Headers',
+            'content-type,x-nd-authorization,authorization,range',
+        );
+        response.setHeader('Access-Control-Allow-Methods', 'POST,GET,OPTIONS');
+        response.setHeader('Access-Control-Expose-Headers', 'X-Total-Count');
+        if (request.method === 'OPTIONS') return response.writeHead(204).end();
+        if (tracks.has(pathname))
+            return serveAudio(response, tracks.get(pathname), request.headers.range);
+        const json = (body, code = 200) =>
+            response
+                .writeHead(code, { 'Content-Type': 'application/json' })
+                .end(JSON.stringify(body));
+        if (pathname === '/auth/login' && request.method === 'POST') {
+            counts.login++;
+            let body = '';
+            request.on('data', (chunk) => {
+                body += chunk;
+            });
+            request.on('end', () => {
+                try {
+                    const login = JSON.parse(body);
+                    if (login.username === 'ci' && login.password === 'synthetic') {
+                        return json({
+                            id: 'ci',
+                            subsonicSalt: 'salt',
+                            subsonicToken: 'fresh',
+                            token: 'renewed',
+                            username: 'ci',
+                        });
+                    }
+                } catch {
+                    return json({}, 400);
+                }
+                return json({}, 401);
+            });
+            return;
+        }
+        if (pathname.startsWith('/api/')) {
+            if (pathname.startsWith('/api/keepalive/')) counts.keepalive++;
+            if (request.headers['x-nd-authorization'] !== 'Bearer renewed') return json({}, 401);
+            if (pathname === '/api/song') {
+                counts.library++;
+                response.setHeader('X-Total-Count', String(songs.length));
+                return json(songs);
+            }
+            if (pathname.startsWith('/api/song/'))
+                return json(songs.find((item) => pathname.endsWith('/' + item.id)));
+            response.setHeader('X-Total-Count', '0');
+            return json([]);
+        }
+        if (pathname === '/rest/stream.view') {
+            const id = searchParams.get('id');
+            if (searchParams.get('t') !== 'fresh' || !['ci0', 'ci1'].includes(id))
+                return json({}, 401);
+            counts[id === 'ci0' ? 'current' : 'next']++;
+            return serveAudio(response, tracks.get('/' + id.slice(-1)), request.headers.range);
+        }
+        const reply = {
+            serverVersion: '0.64.2',
+            status: 'ok',
+            type: 'navidrome',
+            version: '1.16.1',
+        };
+        if (pathname === '/rest/getUser.view') {
+            if (searchParams.get('t') !== 'fresh') {
+                counts.expired++;
+                return json({
+                    'subsonic-response': {
+                        ...reply,
+                        error: { code: 40, message: 'Expired fixture' },
+                        status: 'failed',
+                    },
+                });
+            }
+            counts.user++;
+            reply.user = { adminRole: false, username: 'ci' };
+        }
+        if (pathname === '/rest/ping.view') counts.ping++;
+        if (pathname === '/rest/getMusicFolders.view')
+            reply.musicFolders = { musicFolder: [{ id: 1, name: 'CI' }] };
+        if (pathname === '/rest/getCoverArt.view') return response.writeHead(404).end();
+        return json({ 'subsonic-response': reply });
+    };
+    return { counts, serve };
+}
+
 // Fixture audio is small enough to keep in memory. Support byte ranges so MPV can seek.
 function serveAudio(response, bytes, range) {
     if (!bytes) {
@@ -194,6 +318,190 @@ async function verifyMpv(socket, appPid, streams) {
     await waitFor('MPV paused', async () => (await property('pause')) === true);
     console.log(
         `PASS: MPV streamed MP3, switched to FLAC at ${next.toFixed(2)}s, sought to ${sought.toFixed(2)}s, advanced and paused`,
+    );
+}
+
+async function verifyRecovery(socket, pid, port, counts) {
+    // 预置过期的临时会话，登录、重试和曲库加载均由打包应用执行。
+    const saved = await evaluate(
+        socket,
+        async (url) => {
+            const server = {
+                credential: 'u=ci&s=expired&t=expired',
+                features: {},
+                id: 'ci-server',
+                name: 'CI',
+                ndCredential: 'expired',
+                savePassword: true,
+                type: 'navidrome',
+                url,
+                userId: 'ci',
+                username: 'ci',
+            };
+            if (!(await window.api.localSettings.passwordSet('synthetic', server.id))) return false;
+            localStorage.setItem(
+                'store_authentication',
+                JSON.stringify({
+                    state: {
+                        currentServer: server,
+                        deviceId: 'ci-device',
+                        serverList: { [server.id]: server },
+                    },
+                    version: 2,
+                }),
+            );
+            localStorage.setItem(
+                'store_settings',
+                JSON.stringify({
+                    state: {
+                        lyrics: { fetch: false },
+                        playback: {
+                            mpvAudioDeviceId: 'null/default',
+                            scrobble: { enabled: false },
+                            type: 'local',
+                        },
+                    },
+                    version: 34,
+                }),
+            );
+            history.replaceState(null, '', '#/library/songs');
+            return true;
+        },
+        'http://127.0.0.1:' + port,
+    );
+    assert.equal(saved, true, 'Encrypted test storage unavailable');
+
+    const library = async () => {
+        const before = counts.user;
+        await devTools(socket, 'Page.reload', { ignoreCache: true });
+        await waitFor('Navidrome user check', () => counts.user > before, 30000);
+        await waitFor(
+            'packaged library and MPV',
+            () =>
+                evaluate(socket, () => {
+                    if (location.hash !== '#/library/songs') location.hash = '/library/songs';
+                    return (
+                        !!document.querySelector('#mpv-player-engine') &&
+                        Array.from(document.querySelectorAll('[data-row-index]')).some((cell) =>
+                            cell.textContent.includes('CI music 0'),
+                        )
+                    );
+                }),
+            30000,
+        );
+        await waitFor('MPV running', () =>
+            evaluate(socket, () => window.api.mpvPlayer.isRunning()),
+        );
+    };
+    await library();
+    await library();
+    assert.equal(counts.expired, 1);
+    assert.equal(counts.login, 1);
+    assert.ok(counts.library >= 2);
+    assert.equal(
+        await evaluate(
+            socket,
+            async () => (await window.api.localSettings.passwordGet('ci-server')) === 'synthetic',
+        ),
+        true,
+    );
+    console.log(
+        'PASS: session recovered via Subsonic 40 and one login, encrypted password retained on renderer reload',
+    );
+
+    const prop = (name) => mpvProperty(pid, name);
+    const time = () => prop('time-pos');
+    const toggle = async (state) => {
+        const selector = 'button.player-state-' + state + ':not(:disabled)';
+        await waitFor('visible player control ' + state, () =>
+            evaluate(
+                socket,
+                (css) => {
+                    const button = Array.from(document.querySelectorAll(css)).find(
+                        (el) => el.getClientRects().length,
+                    );
+                    if (!button) return false;
+                    button.click();
+                    return true;
+                },
+                selector,
+            ),
+        );
+    };
+    const reconnect = () =>
+        evaluate(socket, () => {
+            window.dispatchEvent(new Event('offline'));
+            window.dispatchEvent(new Event('online'));
+            window.dispatchEvent(new Event('online'));
+        });
+    await evaluate(socket, () => {
+        const cell = Array.from(document.querySelectorAll('[data-row-index]')).find((el) =>
+            el.textContent.includes('CI music 0'),
+        );
+        cell.click();
+        cell.click();
+    });
+    await waitFor(
+        'play via song table',
+        async () => counts.current > 0 && (await prop('pause')) === false && (await time()) > 0.5,
+    );
+    assert.equal(await prop('current-ao'), 'null');
+    assert.equal(await prop('audio-codec-name'), 'mp3');
+    // 只用 seek 安排测试起点。之后所有加载和恢复都必须由应用自行触发。
+    await evaluate(socket, () => window.api.mpvPlayer.seekTo(15));
+    await waitFor('pause fixture at 15 seconds', async () => (await time()) >= 14.5);
+    await delay(600);
+    await toggle('playing');
+    await waitFor('paused via app', async () => (await prop('pause')) === true);
+    await delay(400);
+    const paused = await time();
+    assert.ok(Math.abs(paused - 15) < 2);
+    const before = { ...counts };
+    await reconnect();
+    await reconnect();
+    await delay(1200);
+    assert.equal(await prop('pause'), true);
+    assert.ok(Math.abs((await time()) - paused) < 0.2);
+    for (const key of ['current', 'next', 'login', 'keepalive', 'user', 'ping'])
+        assert.equal(counts[key], before[key], key);
+    console.log(
+        'PASS: paused reconnect did not log in, probe or load streams at ' +
+            paused.toFixed(2) +
+            's',
+    );
+    const verifyPosition = async (start, previous) => {
+        const first = await waitFor('same track resumed', async () => {
+            if (
+                counts.current <= previous ||
+                (await prop('pause')) !== false ||
+                (await prop('audio-codec-name')) !== 'mp3'
+            )
+                return null;
+            const at = await time();
+            return at > 0 ? at : null;
+        });
+        assert.ok(
+            Math.abs(first - start) <= 2,
+            'Expected ' + start + 's, resumed at ' + first + 's',
+        );
+        await waitFor('resumed progress', async () => (await time()) >= first + 1, 5000);
+        return first;
+    };
+    await toggle('paused');
+    const manual = await verifyPosition(paused, before.current);
+    const playing = await time();
+    const previous = counts.current;
+    await reconnect();
+    const automatic = await verifyPosition(playing, previous);
+    assert.equal(counts.login, 1);
+    assert.equal(counts.keepalive, 0);
+    console.log(
+        'PASS: resume via app UI and simulated reconnect at ' +
+            manual.toFixed(2) +
+            's and ' +
+            automatic.toFixed(2) +
+            's, advanced >1s, requests ' +
+            JSON.stringify(counts),
     );
 }
 
@@ -297,9 +605,8 @@ try {
     for (const [index, file] of fixturePaths.entries()) {
         tracks.set(`/${index}`, await readFile(file));
     }
-    server = createServer((request, response) =>
-        serveAudio(response, tracks.get(request.url), request.headers.range),
-    );
+    const fixture = navidromeFixture(tracks);
+    server = createServer(fixture.serve);
     server.listen(0, '127.0.0.1');
     await once(server, 'listening');
     const { port } = server.address();
@@ -339,6 +646,11 @@ try {
         app.pid,
         [0, 1].map((index) => `http://127.0.0.1:${port}/${index}`),
     );
+    await evaluate(socket, () => window.api.mpvPlayer.quit());
+    await verifyRecovery(socket, app.pid, port, fixture.counts).catch((error) => {
+        console.error('Navidrome request counts', fixture.counts);
+        throw error;
+    });
 } finally {
     socket?.close();
     if (app?.pid && app.exitCode === null && app.signalCode === null) {

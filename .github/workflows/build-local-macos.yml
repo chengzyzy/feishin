@@ -133,7 +133,7 @@ jobs:
           mpv --version | sed -n '1p'
           ffmpeg -version | sed -n '1p'
 
-      - name: Verify packaged startup, tag editing and MPV
+      - name: Verify packaged startup, tags, MPV and Navidrome recovery
         timeout-minutes: 6
         run: |
           set -euo pipefail
@@ -145,6 +145,7 @@ jobs:
           trap 'hdiutil detach "$mounted" -quiet || hdiutil detach "$mounted" -quiet -force' EXIT
           node scripts/verify-packaged-macos.mjs "$mounted/Feishin.app" dist/startup.log 2>&1 \
             | tee dist/macos-regression.log
+          node scripts/check-packaged-report.mjs dist/macos-regression.log
 
       - name: Upload regression logs on failure
         if: failure()

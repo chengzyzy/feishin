@@ -3,7 +3,7 @@ import isElectron from 'is-electron';
 import debounce from 'lodash/debounce';
 import isEqual from 'lodash/isEqual';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useNavigate } from 'react-router';
+import { useLocation, useNavigate } from 'react-router';
 
 import { api } from '/@/renderer/api';
 import { controller } from '/@/renderer/api/controller';
@@ -48,6 +48,7 @@ export const useServerAuthenticated = () => {
     const serverId = useCurrentServerId();
     const [ready, setReady] = useState(AuthState.LOADING);
     const navigate = useNavigate();
+    const onOfflinePage = useLocation().pathname === AppRoute.NO_NETWORK;
     const navigateRef = useRef(navigate);
     const retryCountRef = useRef<number>(0);
 
@@ -337,7 +338,13 @@ export const useServerAuthenticated = () => {
     );
 
     useEffect(() => {
-        if (!serverId) {
+        // 离线页和首页共享同一个认证组件。返回首页时必须重新校验同一服务器。
+        if (onOfflinePage || !serverId) {
+            priorServerId.current = undefined;
+            if (onOfflinePage) {
+                setReady(AuthState.INVALID);
+                return;
+            }
             logger.info('Server authentication invalid', {
                 reason: 'No server selected',
             });
@@ -365,7 +372,7 @@ export const useServerAuthenticated = () => {
         return () => {
             debouncedAuth.cancel();
         };
-    }, [debouncedAuth, serverId]);
+    }, [debouncedAuth, onOfflinePage, serverId]);
 
     return ready;
 };
