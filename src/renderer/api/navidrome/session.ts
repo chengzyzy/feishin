@@ -4,11 +4,14 @@ import isElectron from 'is-electron';
 import i18n from '/@/i18n/i18n';
 import { useAuthStore } from '/@/renderer/store/auth.store';
 import { logger } from '/@/renderer/utils/logger';
+import { getServerUrl } from '/@/renderer/utils/normalize-server-url';
 import { toast } from '/@/shared/components/toast/toast';
 import { ServerListItemWithCredential, ServerType } from '/@/shared/types/domain-types';
 
 type Server = ServerListItemWithCredential;
 type Session = {
+    lastAttempt?: number;
+    lastProgress?: { at: number; track: string };
     login?: Promise<Server>;
     renewedAt: number;
 };
@@ -82,16 +85,7 @@ export async function requestNavidrome(
         }
         const latest = activeServer(server, started);
         if (reply && Number(reply.data?.['subsonic-response']?.error?.code) !== 40) {
-            const header = reply.headers['x-nd-authorization'];
-            if (
-                typeof header === 'string' &&
-                header &&
-                latest.ndCredential === current.ndCredential &&
-                latest.credential === current.credential
-            ) {
-                useAuthStore.getState().actions.updateServer(server.id, { ndCredential: header });
-                started.renewedAt = Date.now();
-            }
+            acceptRenewal(reply, current, latest, started);
             return reply;
         }
         if (attempt) throw new NavidromeRequestError(401);
@@ -111,6 +105,60 @@ export async function requestNavidrome(
         if (operation === 'write') throw new NavidromeRequestError(401);
     }
     throw new NavidromeRequestError(401);
+}
+
+function acceptRenewal(reply: AxiosResponse, current: Server, latest: Server, started: Session) {
+    const header = reply.headers['x-nd-authorization'];
+    if (
+        typeof header === 'string' &&
+        header &&
+        latest.ndCredential === current.ndCredential &&
+        latest.credential === current.credential
+    ) {
+        useAuthStore.getState().actions.updateServer(current.id, { ndCredential: header });
+        started.renewedAt = Date.now();
+    }
+}
+
+const KEEPALIVE_INTERVAL = 30 * 60 * 1000;
+
+// 只根据连续的播放进度续期，不启动后台定时器，也不发送曲名和位置。
+export async function playbackProgress(serverId: string, track: string, delta: number) {
+    const current = useAuthStore.getState().currentServer;
+    if (current?.type !== ServerType.NAVIDROME || current.id !== serverId || !current.ndCredential)
+        return;
+
+    const started = session;
+    const now = Date.now();
+    const previous = started.lastProgress;
+    started.lastProgress = delta > 0 && delta <= 3 ? { at: now, track } : undefined;
+    if (
+        !started.lastProgress ||
+        previous?.track !== track ||
+        now - previous.at > 3000 ||
+        started.login ||
+        now - Math.max(started.renewedAt, started.lastAttempt ?? 0) < KEEPALIVE_INTERVAL
+    )
+        return;
+
+    started.lastAttempt = now;
+    try {
+        const reply = await axios.get(`${getServerUrl(current)}/api/keepalive/feishin`, {
+            headers: { 'x-nd-authorization': `Bearer ${current.ndCredential}` },
+            timeout: 10000,
+        });
+        if (session === started)
+            acceptRenewal(reply, current, activeServer(current, started), started);
+    } catch (error) {
+        if (session !== started) return;
+        const status = isAxiosError(error) ? error.response?.status : undefined;
+        if (status === 404 || status === 405) started.lastAttempt = Infinity;
+        logger.warn('Navidrome keepalive unavailable', { status });
+    }
+}
+
+export function resetPlaybackProgress() {
+    session.lastProgress = undefined;
 }
 
 function activeServer(server: Server, started: Session) {

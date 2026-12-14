@@ -36,7 +36,7 @@ const reject = (status) =>
 const ok = (body = {}, headers = {}) => ({ data: body, headers, status: 200 });
 const login = () => ok({ subsonicSalt: 'salt', subsonicToken: 'ss', token: 'new' });
 
-function fixture(post = login, server = initial) {
+function fixture(post = login, server = initial, get = ok) {
     const calls = { delete: 0, login: 0, notices: 0 };
     const state = { currentServer: server, serverList: { a: server } };
     const subscribers = new Set();
@@ -58,9 +58,11 @@ function fixture(post = login, server = initial) {
         '/@/i18n/i18n': { t: (k) => k },
         '/@/renderer/store/auth.store': st,
         '/@/renderer/utils/logger': { logger: { warn: () => undefined } },
+        '/@/renderer/utils/normalize-server-url': { getServerUrl: (s) => s.url },
         '/@/shared/components/toast/toast': { toast: { error: () => calls.notices++ } },
         '/@/shared/types/domain-types': { ServerType: { NAVIDROME: 'navidrome' } },
         axios: {
+            get,
             isAxiosError: axios.isAxiosError,
             post: async () => {
                 calls.login++;
@@ -182,5 +184,70 @@ test('A4: logout cancels a delayed successful or rejected login', async () => {
         assert.equal(state.currentServer.id, 'other');
         assert.equal(state.serverList.a, initial);
         assert.equal(calls.notices, 0);
+    }
+});
+
+const interval = 30 * 60 * 1000;
+const advance = async (t, api, track = 'one', id = 'a') => {
+    await api.playbackProgress(id, track, 0.5);
+    t.mock.timers.tick(500);
+    await api.playbackProgress(id, track, 0.5);
+};
+test('B1: playback renews only once per interval across songs and uses the latest token', async (t) => {
+    t.mock.timers.enable({ apis: ['Date'], now: 1 });
+    const sent = [];
+    const { api, state } = fixture(login, initial, async (url, config) => {
+        sent.push([url, config.headers['x-nd-authorization']]);
+        return ok({}, { 'x-nd-authorization': 'issued' + sent.length });
+    });
+    await advance(t, api);
+    assert.equal(sent.length, 0);
+    t.mock.timers.tick(interval);
+    await advance(t, api);
+    await advance(t, api, 'two');
+    t.mock.timers.tick(interval);
+    await advance(t, api, 'two');
+    assert.deepEqual(
+        sent,
+        ['old', 'issued1'].map((v) => [initial.url + '/api/keepalive/feishin', 'Bearer ' + v]),
+    );
+    assert.equal(state.currentServer.ndCredential, 'issued2');
+});
+test('B2: regular renewal, seek, resume gaps and switched servers suppress keepalive', async (t) => {
+    t.mock.timers.enable({ apis: ['Date'], now: 1 });
+    let sent = 0;
+    const { api, publish, request } = fixture(login, initial, async () => {
+        sent++;
+        return ok();
+    });
+    t.mock.timers.tick(interval);
+    await request(() => ok({}, { 'x-nd-authorization': 'renewed' }));
+    await advance(t, api);
+    t.mock.timers.tick(interval);
+    await api.playbackProgress('a', 'one', 0.5);
+    await api.playbackProgress('a', 'one', 20);
+    await api.playbackProgress('a', 'two', 0.5);
+    publish({ ...initial, id: 'b' });
+    t.mock.timers.tick(interval);
+    await advance(t, api);
+    assert.equal(sent, 0);
+});
+test('B3: unsupported servers stop, transient failures back off without logout', async (t) => {
+    t.mock.timers.enable({ apis: ['Date'], now: 1 });
+    for (const status of [404, 405, 401, 429, undefined]) {
+        let sent = 0;
+        const { api, calls, state } = fixture(login, initial, () => {
+            sent++;
+            return reject(status);
+        });
+        t.mock.timers.tick(interval);
+        await advance(t, api);
+        await advance(t, api);
+        assert.equal(sent, 1);
+        t.mock.timers.tick(interval);
+        await advance(t, api);
+        assert.equal(sent, [404, 405].includes(status) ? 1 : 2);
+        assert.equal(state.currentServer, initial);
+        assert.deepEqual(calls, { delete: 0, login: 0, notices: 0 });
     }
 });

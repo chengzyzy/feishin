@@ -2,11 +2,13 @@ import isElectron from 'is-electron';
 import { useEffect } from 'react';
 
 import i18n from '/@/i18n/i18n';
+import { playbackProgress, resetPlaybackProgress } from '/@/renderer/api/navidrome/session';
 import { eventEmitter } from '/@/renderer/events/event-emitter';
 import { UserFavoriteEventPayload, UserRatingEventPayload } from '/@/renderer/events/events';
 import { DiscordRpcHook } from '/@/renderer/features/discord-rpc/use-discord-rpc';
 import { DlnaPlayer } from '/@/renderer/features/player/audio-player/dlna-player';
 import { MainPlayerListenerHook } from '/@/renderer/features/player/audio-player/hooks/use-main-player-listener';
+import { usePlayerEvents } from '/@/renderer/features/player/audio-player/hooks/use-player-events';
 import { JukeboxPlayer } from '/@/renderer/features/player/audio-player/jukebox-player';
 import { MpvPlayer } from '/@/renderer/features/player/audio-player/mpv-player';
 import { WebPlayer } from '/@/renderer/features/player/audio-player/web-player';
@@ -46,12 +48,13 @@ import {
     useCurrentServerId,
     usePlaybackSettings,
     usePlaybackType,
+    usePlayerStore,
     useSettingsStoreActions,
 } from '/@/renderer/store';
 import { logger } from '/@/renderer/utils/logger';
 import { toast } from '/@/shared/components/toast/toast';
 import { LibraryItem } from '/@/shared/types/domain-types';
-import { PlayerType } from '/@/shared/types/types';
+import { PlayerStatus, PlayerType } from '/@/shared/types/types';
 const CODEC_PROBES = [
     { codec: 'mp3', container: 'mp3', mime: 'audio/mpeg' },
 
@@ -120,6 +123,32 @@ function isSafari() {
 
 export const AudioPlayers = () => {
     const playbackType = usePlaybackType();
+    const radio = useIsRadioActive();
+    usePlayerEvents(
+        {
+            onPlayerProgress: ({ timestamp }, prev) => {
+                if (
+                    radio ||
+                    (playbackType !== PlayerType.LOCAL && playbackType !== PlayerType.WEB) ||
+                    !navigator.onLine
+                )
+                    return;
+                const { getPlayerData, player } = usePlayerStore.getState();
+                if (player.status !== PlayerStatus.PLAYING) return;
+                const { currentSong } = getPlayerData();
+                if (currentSong?._serverId)
+                    void playbackProgress(
+                        currentSong._serverId,
+                        currentSong._uniqueId,
+                        timestamp - prev.timestamp,
+                    );
+            },
+            onPlayerSeekToTimestamp: resetPlaybackProgress,
+            onPlayerStatus: resetPlaybackProgress,
+            onQueueRestored: resetPlaybackProgress,
+        },
+        [playbackType, radio],
+    );
     const serverId = useCurrentServerId();
     const { resetSampleRate } = useSettingsStoreActions();
     const {
