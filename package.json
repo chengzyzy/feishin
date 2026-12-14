@@ -107,7 +107,7 @@
         "clsx": "^2.1.1",
         "cmdk": "^1.1.1",
         "dayjs": "^1.11.23",
-        "dompurify": "^3.4.17",
+        "dompurify": "^3.5.1",
         "electron-debug": "^3.2.0",
         "electron-localshortcut": "^3.2.1",
         "electron-log": "^5.4.4",
@@ -150,7 +150,7 @@
         "taglib-wasm": "^2.4.1",
         "validate-color": "^2.2.4",
         "wavesurfer.js": "^7.12.12",
-        "ws": "^8.22.2",
+        "ws": "^8.23.2",
         "zod": "^3.25.76",
         "zustand": "^5.1.0"
     },

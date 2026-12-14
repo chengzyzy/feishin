@@ -9,3 +9,6 @@ minimumReleaseAgeExclude:
     - 'taglib-wasm@1.5.1'
 overrides:
     'xml2js': '0.5.0'
+    'tar': '8.0.2'
+    'cross-spawn@^7.0.0': '7.1.1'
+    '@electron/rebuild>node-gyp': '13.2.0'
