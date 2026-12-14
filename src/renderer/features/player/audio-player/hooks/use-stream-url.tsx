@@ -2,7 +2,8 @@ import { useQuery } from '@tanstack/react-query';
 import { useEffect, useRef } from 'react';
 
 import { api } from '/@/renderer/api';
-import { TranscodingConfig } from '/@/renderer/store';
+import { getStreamRevision } from '/@/renderer/api/navidrome/session';
+import { TranscodingConfig, useAuthStore } from '/@/renderer/store';
 import { QueueSong } from '/@/shared/types/domain-types';
 
 export function useSongUrl(
@@ -10,6 +11,7 @@ export function useSongUrl(
     current: boolean,
     transcode: Partial<TranscodingConfig>,
 ): string | undefined {
+    const revision = useAuthStore(getStreamRevision);
     const prior = useRef(['', '']);
     const shouldReusePrior = Boolean(
         song?._serverId && current && prior.current[0] === song._uniqueId && prior.current[1],
@@ -31,6 +33,7 @@ export function useSongUrl(
         queryKey: [
             song?._serverId,
             'stream-url',
+            revision,
             song?.id,
             shouldReusePrior ? 'reuse-prior' : transcode.bitrate,
             shouldReusePrior ? 'reuse-prior' : transcode.format,

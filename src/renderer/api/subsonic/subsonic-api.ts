@@ -4,14 +4,14 @@ import qs from 'qs';
 import { z } from 'zod';
 
 import i18n from '/@/i18n/i18n';
+import { requestNavidrome } from '/@/renderer/api/navidrome/session';
 import { validateResponse } from '/@/renderer/api/response-validation';
 import { authenticationFailure } from '/@/renderer/api/utils';
-import { useAuthStore } from '/@/renderer/store';
 import { getServerUrl } from '/@/renderer/utils/normalize-server-url';
 import { ssType } from '/@/shared/api/subsonic/subsonic-types';
 import { hasFeature } from '/@/shared/api/utils';
 import { toast } from '/@/shared/components/toast/toast';
-import { ServerListItemWithCredential } from '/@/shared/types/domain-types';
+import { ServerListItemWithCredential, ServerType } from '/@/shared/types/domain-types';
 import { ServerFeature } from '/@/shared/types/features-types';
 
 const SUBSONIC_AUTH_ERROR_CODE = 40;
@@ -400,40 +400,35 @@ axiosClient.defaults.paramsSerializer = (params) => {
     return qs.stringify(params, { arrayFormat: 'repeat' });
 };
 
-axiosClient.interceptors.response.use(
-    (response) => {
-        const data = response.data;
-        if (data['subsonic-response'].status !== 'ok') {
-            // Suppress code related to non-linked lastfm or spotify from Navidrome
-            if (data['subsonic-response'].error.code !== 0) {
-                const currentServer = useAuthStore.getState().currentServer;
-                const isAuthenticated = Boolean(currentServer?.credential);
-                const errorCode = data['subsonic-response'].error.code;
-                const errorMessage = data['subsonic-response'].error.message as string | undefined;
-                // Servers may return code as string ("40") — coerce before comparing
-                const numericCode = Number(errorCode);
-                const isAuthError = numericCode === SUBSONIC_AUTH_ERROR_CODE;
+const checkSubsonicResponse = (
+    response: AxiosResponse,
+    currentServer: null | ServerListItemWithCredential,
+) => {
+    const envelope = response.data?.['subsonic-response'];
+    if (envelope?.error && envelope.status !== 'ok') {
+        // Suppress code related to non-linked lastfm or spotify from Navidrome
+        if (envelope.error.code !== 0) {
+            const isAuthenticated = Boolean(currentServer?.credential);
+            const errorCode = envelope.error.code;
+            const errorMessage = envelope.error.message as string | undefined;
+            // Servers may return code as string ("40") — coerce before comparing
+            const numericCode = Number(errorCode);
+            const isAuthError = numericCode === SUBSONIC_AUTH_ERROR_CODE;
 
-                if (isAuthenticated && isAuthError) {
-                    authenticationFailure(currentServer, errorMessage);
-                } else if (isAuthenticated) {
-                    toast.error({
-                        message: errorMessage,
-                        title: i18n.t('error.genericError') as string,
-                    });
-                }
-
-                // Since we do status === 200, override this value with the error code
-                response.status = numericCode || errorCode;
+            if (isAuthenticated && isAuthError && currentServer?.type === ServerType.SUBSONIC) {
+                authenticationFailure(currentServer, errorMessage);
+            } else if (isAuthenticated) {
+                toast.error({
+                    message: errorMessage,
+                    title: i18n.t('error.genericError') as string,
+                });
             }
-        }
 
-        return response;
-    },
-    (error) => {
-        return Promise.reject(error);
-    },
-);
+            // Since we do status === 200, override this value with the error code
+            response.status = numericCode || errorCode;
+        }
+    }
+};
 
 const keysToSkipEmptyCheck = new Set([
     'artist',
@@ -501,97 +496,106 @@ export const ssApiClient = (args: {
                 throw new Error('Not authenticated');
             }
 
-            let baseUrl: string | undefined;
-            const authParams: Record<string, any> = {};
-
             const { params, path: api } = parsePath(path);
+            const send = (current: null | ServerListItemWithCredential) => {
+                let baseUrl: string | undefined;
+                const authParams: Record<string, any> = {};
 
-            if (server) {
-                const serverUrl = getServerUrl(server, forceRemoteUrl);
-                baseUrl = serverUrl ? `${serverUrl}/rest` : undefined;
-                const token = server.credential;
-                const params = token.split(/&?\w=/gm);
+                if (current) {
+                    const serverUrl = getServerUrl(current, forceRemoteUrl);
+                    baseUrl = serverUrl ? `${serverUrl}/rest` : undefined;
+                    const token = current.credential;
+                    const params = token.split(/&?\w=/gm);
 
-                authParams.u = decodeURIComponent(server.username);
-                if (params?.length === 4) {
-                    authParams.s = params[2];
-                    authParams.t = params[3];
-                } else if (params?.length === 3) {
-                    authParams.p = decodeURIComponent(params[2]);
+                    authParams.u = decodeURIComponent(current.username);
+                    if (params?.length === 4) {
+                        authParams.s = params[2];
+                        authParams.t = params[3];
+                    } else if (params?.length === 3) {
+                        authParams.p = decodeURIComponent(params[2]);
+                    }
+                } else {
+                    baseUrl = url;
                 }
-            } else {
-                baseUrl = url;
-            }
 
-            const request: AxiosRequestConfig = {
-                headers,
-                signal,
-                // In cases where we have a fallback, don't notify the error
-                transformResponse: silent ? silentlyTransformResponse : undefined,
-                url: `${baseUrl}/${api}`,
+                const request: AxiosRequestConfig = {
+                    headers,
+                    signal,
+                    timeout:
+                        api === 'getUser.view' && current?.type === ServerType.NAVIDROME
+                            ? 30000
+                            : undefined,
+                    // In cases where we have a fallback, don't notify the error
+                    transformResponse: silent ? silentlyTransformResponse : undefined,
+                    url: `${baseUrl}/${api}`,
+                };
+
+                const isGetTranscodeDecisionPost =
+                    method === 'POST' && api === 'getTranscodeDecision.view';
+
+                if (isGetTranscodeDecisionPost && body != null) {
+                    request.method = 'POST';
+                    request.headers = {
+                        ...headers,
+                        'Content-Type': 'application/json',
+                    };
+                    request.data = body;
+                    request.params = {
+                        c: 'Feishin',
+                        f: 'json',
+                        v: '1.13.0',
+                        ...authParams,
+                        ...(typeof rawQuery === 'object' && rawQuery !== null
+                            ? (rawQuery as Record<string, unknown>)
+                            : {}),
+                    };
+                } else if (hasFeature(server, ServerFeature.OS_FORM_POST)) {
+                    headers['Content-Type'] = 'application/x-www-form-urlencoded';
+                    request.method = 'POST';
+                    const data = {
+                        c: 'Feishin',
+                        f: 'json',
+                        v: '1.13.0',
+                        ...authParams,
+                        ...params,
+                    };
+                    request.data = qs.stringify(data, { arrayFormat: 'repeat' });
+                } else {
+                    const data = {
+                        c: 'Feishin',
+                        f: 'json',
+                        v: '1.13.0',
+                        ...authParams,
+                        ...params,
+                    };
+                    request.method = method;
+                    request.params = data;
+                }
+
+                return axiosClient.request<z.infer<typeof ssType._response.baseResponse>>(request);
             };
-
-            const isGetTranscodeDecisionPost =
-                method === 'POST' && api === 'getTranscodeDecision.view';
-
-            if (isGetTranscodeDecisionPost && body != null) {
-                request.method = 'POST';
-                request.headers = {
-                    ...headers,
-                    'Content-Type': 'application/json',
-                };
-                request.data = body;
-                request.params = {
-                    c: 'Feishin',
-                    f: 'json',
-                    v: '1.13.0',
-                    ...authParams,
-                    ...(typeof rawQuery === 'object' && rawQuery !== null
-                        ? (rawQuery as Record<string, unknown>)
-                        : {}),
-                };
-            } else if (hasFeature(server, ServerFeature.OS_FORM_POST)) {
-                headers['Content-Type'] = 'application/x-www-form-urlencoded';
-                request.method = 'POST';
-                const data = {
-                    c: 'Feishin',
-                    f: 'json',
-                    v: '1.13.0',
-                    ...authParams,
-                    ...params,
-                };
-                request.data = qs.stringify(data, { arrayFormat: 'repeat' });
-            } else {
-                const data = {
-                    c: 'Feishin',
-                    f: 'json',
-                    v: '1.13.0',
-                    ...authParams,
-                    ...params,
-                };
-                request.method = method;
-                request.params = data;
-            }
-
             try {
-                const result =
-                    await axiosClient.request<z.infer<typeof ssType._response.baseResponse>>(
-                        request,
-                    );
+                // 即使服务器支持表单 POST，操作的语义仍由 Subsonic 路径决定。
+                const read = /^(get[A-Z]|ping\.|search3\.)/.test(api);
+                const response =
+                    server?.type === ServerType.NAVIDROME
+                        ? await requestNavidrome(server, send, read ? 'read' : 'write', signal)
+                        : await send(server);
+                checkSubsonicResponse(response, server);
                 validateResponse({
                     controller: 'Subsonic',
                     method,
                     path: api,
-                    response: result.data['subsonic-response'],
+                    response: response.data['subsonic-response'],
                     route,
-                    status: result.status,
-                    validationResponse: result.data,
+                    status: response.status,
+                    validationResponse: response.data,
                 });
 
                 return {
-                    body: result.data['subsonic-response'],
-                    headers: result.headers as any,
-                    status: result.status,
+                    body: response.data['subsonic-response'],
+                    headers: response.headers as any,
+                    status: response.status,
                 };
             } catch (e: any | AxiosError | Error) {
                 if (isAxiosError(e)) {

@@ -2156,7 +2156,7 @@ export const SubsonicController: InternalControllerEndpoint = {
         });
 
         if (res.status !== 200) {
-            throw new Error('Failed to get user info');
+            throw Object.assign(new Error('Failed to get user info'), { status: res.status });
         }
 
         return {

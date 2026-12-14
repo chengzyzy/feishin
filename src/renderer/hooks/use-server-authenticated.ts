@@ -8,9 +8,15 @@ import { useNavigate } from 'react-router';
 import { api } from '/@/renderer/api';
 import { controller } from '/@/renderer/api/controller';
 import { AppRoute } from '/@/renderer/router/routes';
-import { getServerById, useAuthStoreActions, useCurrentServerId } from '/@/renderer/store';
+import {
+    getServerById,
+    useAuthStore,
+    useAuthStoreActions,
+    useCurrentServerId,
+} from '/@/renderer/store';
 import { logger } from '/@/renderer/utils/logger';
 import { toast } from '/@/shared/components/toast/toast';
+import { ServerType } from '/@/shared/types/domain-types';
 import { AuthState } from '/@/shared/types/types';
 
 const localSettings = isElectron() ? window.api.localSettings : null;
@@ -69,7 +75,6 @@ export const useServerAuthenticated = () => {
                 logger.info('Authenticating server', {
                     method: 'getUserInfo',
                     serverId: serverWithAuth.id,
-                    serverName: serverWithAuth.name,
                     serverType: serverWithAuth.type,
                 });
 
@@ -88,6 +93,7 @@ export const useServerAuthenticated = () => {
                         throw new Error('Failed to get user info');
                     }
 
+                    if (useAuthStore.getState().currentServer?.id !== serverWithAuth.id) return;
                     // Update server with user info (in case isAdmin changed)
                     updateServer(serverWithAuth.id, {
                         isAdmin: userInfo.isAdmin,
@@ -122,7 +128,6 @@ export const useServerAuthenticated = () => {
                             action: 'server_info_fetch_failed',
                             error: (serverInfoError as Error).message,
                             serverId: serverWithAuth.id,
-                            serverName: serverWithAuth.name,
                         });
                     }
 
@@ -130,9 +135,7 @@ export const useServerAuthenticated = () => {
                         isAdmin: userInfo.isAdmin,
                         method: 'getUserInfo',
                         serverId: serverWithAuth.id,
-                        serverName: serverWithAuth.name,
                         serverType: serverWithAuth.type,
-                        userId: userInfo.id,
                     });
 
                     const elapsedTime = Date.now() - authStartTime;
@@ -142,9 +145,12 @@ export const useServerAuthenticated = () => {
                         await new Promise((resolve) => setTimeout(resolve, remainingDelay));
                     }
 
+                    if (useAuthStore.getState().currentServer?.id !== serverWithAuth.id) return;
                     setReady(AuthState.VALID);
                     return;
                 } catch (getUserInfoError: any) {
+                    // Navidrome 已在原生和兼容接口共用的请求层恢复，不能再尝试密码登录。
+                    if (serverWithAuth.type === ServerType.NAVIDROME) throw getUserInfoError;
                     // Check if it's a forbidden/authentication error (401 or 403)
                     const isForbiddenError =
                         getUserInfoError?.response?.status === 401 ||
@@ -161,9 +167,7 @@ export const useServerAuthenticated = () => {
                                 method: 'authenticate',
                                 reason: 'getUserInfo failed with forbidden error',
                                 serverId: serverWithAuth.id,
-                                serverName: serverWithAuth.name,
                                 serverType: serverWithAuth.type,
-                                url: serverWithAuth.url,
                             });
 
                             // Authenticate using the API controller
@@ -223,7 +227,6 @@ export const useServerAuthenticated = () => {
                                     action: 'server_info_fetch_failed',
                                     error: (serverInfoError as Error).message,
                                     serverId: serverWithAuth.id,
-                                    serverName: serverWithAuth.name,
                                 });
                             }
 
@@ -231,10 +234,7 @@ export const useServerAuthenticated = () => {
                                 isAdmin: authData.isAdmin,
                                 method: 'authenticate',
                                 serverId: serverWithAuth.id,
-                                serverName: serverWithAuth.name,
                                 serverType: serverWithAuth.type,
-                                userId: authData.userId,
-                                username: authData.username,
                             });
 
                             // Ensure minimum delay before completing authentication
@@ -254,6 +254,15 @@ export const useServerAuthenticated = () => {
                     throw getUserInfoError;
                 }
             } catch (error) {
+                if (serverWithAuth.type === ServerType.NAVIDROME) {
+                    if (useAuthStore.getState().currentServer?.id !== serverWithAuth.id) return;
+                    logger.warn('Navidrome startup check unavailable', {
+                        status: (error as { status?: number })?.status,
+                    });
+                    setReady(AuthState.INVALID);
+                    navigateRef.current(AppRoute.NO_NETWORK, { replace: true });
+                    return;
+                }
                 const errorMessage = (error as Error).message || 'Authentication failed';
                 const isNetwork = isNetworkError(error);
 
@@ -268,7 +277,6 @@ export const useServerAuthenticated = () => {
                         maxRetries: MAX_NETWORK_RETRIES,
                         retryDelayMs: NETWORK_RETRY_DELAY_MS,
                         serverId: serverWithAuth.id,
-                        serverName: serverWithAuth.name,
                         serverType: serverWithAuth.type,
                     });
 
@@ -287,7 +295,6 @@ export const useServerAuthenticated = () => {
                         attempts: retryAttempt + 1,
                         error: errorMessage,
                         serverId: serverWithAuth.id,
-                        serverName: serverWithAuth.name,
                         serverType: serverWithAuth.type,
                     });
 
@@ -301,7 +308,6 @@ export const useServerAuthenticated = () => {
                 logger.error('Server authentication failed', {
                     error: errorMessage,
                     serverId: serverWithAuth.id,
-                    serverName: serverWithAuth.name,
                     serverType: serverWithAuth.type,
                 });
 

@@ -8,6 +8,7 @@ import type {
 
 import { QueryCache, QueryClient } from '@tanstack/react-query';
 
+import { NavidromeRequestError } from '/@/renderer/api/navidrome/session';
 import { toast } from '/@/shared/components/toast/toast';
 
 const queryCache = new QueryCache({
@@ -21,12 +22,16 @@ const queryCache = new QueryCache({
 
 const queryConfig: DefaultOptions = {
     mutations: {
-        retry: process.env.NODE_ENV === 'production' ? 3 : false,
+        retry: (count, error) =>
+            process.env.NODE_ENV === 'production' &&
+            !(error instanceof NavidromeRequestError) &&
+            count < 3,
     },
     queries: {
         gcTime: 1000 * 20, // 20 seconds
         refetchOnWindowFocus: false,
-        retry: process.env.NODE_ENV === 'production',
+        retry: (_count, error) =>
+            process.env.NODE_ENV === 'production' && !(error instanceof NavidromeRequestError),
         staleTime: 1000 * 10, // 10 seconds
         throwOnError: (error: any) => {
             return error?.response?.status >= 500;
